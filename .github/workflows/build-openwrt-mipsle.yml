@@ -1,0 +1,168 @@
+name: Build OpenWrt MIPSLE (frpc + sing-box TUN)
+
+# 说明：
+# - mipsle / mipsel 只是 CPU 架构（小端 MIPS），固件必须落到具体 subtarget + 设备 profile。
+# - 在 Actions 页面点 "Run workflow" 选择目标；profile 填
+#   target/linux/<target>/image/<subtarget>.mk 中 `define Device/xxx` 的 xxx。
+# - 已内置：frpc、sing-box（TUN 为核心功能）+ kmod-tun + ip-full。
+# - TUN 运行时需以 root 启动 sing-box：/etc/config/sing-box 中设置 option user 'root'，
+#   并在 /etc/sing-box/config.json 中配置 "type": "tun" 的 inbound。
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "源码分支（24.10 固定 feeds 更稳；main 滚动）"
+        required: true
+        type: choice
+        default: openwrt-24.10
+        options:
+          - openwrt-24.10
+          - main
+      target:
+        description: "MIPS 小端 subtarget"
+        required: true
+        type: choice
+        default: ramips/mt7621
+        options:
+          - ramips/mt7621
+          - ramips/mt76x8
+          - ramips/mt7620
+          - ramips/rt305x
+      profile:
+        description: "设备 profile（define Device/xxx 中的 xxx）"
+        required: true
+        type: string
+        default: mediatek_mt7621-eval-board
+      singbox_variant:
+        description: "sing-box 版本（tiny 更适合 16MB Flash）"
+        required: true
+        type: choice
+        default: tiny
+        options:
+          - tiny
+          - full
+      include_luci:
+        description: "是否包含 LuCI Web 管理界面"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  TARGET: ${{ inputs.target }}
+  PROFILE: ${{ inputs.profile }}
+  SB_VARIANT: ${{ inputs.singbox_variant }}
+  INCLUDE_LUCI: ${{ inputs.include_luci }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout OpenWrt source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Resolve target variables
+        id: tv
+        run: |
+          echo "name=${TARGET%%/*}" >> "$GITHUB_OUTPUT"
+          echo "sub=${TARGET##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate device profile
+        run: |
+          TARGET_NAME="${TARGET%%/*}"
+          SUBTARGET="${TARGET##*/}"
+          MK="target/linux/${TARGET_NAME}/image/${SUBTARGET}.mk"
+          if [ ! -f "$MK" ]; then
+            echo "::error::目标定义不存在：$MK"
+            exit 1
+          fi
+          if ! grep -q "^define Device/${PROFILE}$" "$MK"; then
+            echo "::error::$MK 中没有 Device/${PROFILE}，请修改 profile 输入"
+            echo "----- 可用 profile -----"
+            grep '^define Device/' "$MK" | sed 's/^define Device\///' | head -60
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip zlib1g-dev wget \
+            xsltproc file perl subversion
+
+      - name: Cache downloaded sources
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: openwrt-dl-${{ inputs.branch }}-${{ github.sha }}
+          restore-keys: |
+            openwrt-dl-${{ inputs.branch }}-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config
+        run: |
+          TARGET_NAME="${TARGET%%/*}"
+          SUBTARGET="${TARGET##*/}"
+
+          if [ "$SB_VARIANT" = "tiny" ]; then
+            SB_CONFIG="CONFIG_PACKAGE_sing-box-tiny=y"
+          else
+            SB_CONFIG="CONFIG_PACKAGE_sing-box=y"
+          fi
+
+          LUCI_CONFIG=""
+          if [ "$INCLUDE_LUCI" = "true" ]; then
+            LUCI_CONFIG="CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-firewall=y"
+          fi
+
+          cat > .config <<EOF
+          CONFIG_TARGET_${TARGET_NAME}=y
+          CONFIG_TARGET_${TARGET_NAME}_${SUBTARGET}=y
+          CONFIG_TARGET_DEVICE_${TARGET_NAME}_${SUBTARGET}_DEVICE_${PROFILE}=y
+          ${LUCI_CONFIG}
+          CONFIG_PACKAGE_frpc=y
+          ${SB_CONFIG}
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_ip-full=y
+          CONFIG_PACKAGE_ca-bundle=y
+          EOF
+
+          make defconfig
+
+          echo "===== 关键配置核对 ====="
+          grep -E '^CONFIG_TARGET_|^CONFIG_PACKAGE_(frpc|sing-box|sing-box-tiny|kmod-tun|ip-full)=' .config \
+            | grep -E 'DEVICE|frpc|sing-box|kmod-tun|ip-full' | head -30
+
+      - name: Build firmware
+        run: |
+          make download -j$(nproc) || make download -j1
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Verify firmware
+        run: |
+          OUT="bin/targets/${{ steps.tv.outputs.name }}/${{ steps.tv.outputs.sub }}"
+          echo "===== 输出目录 ====="
+          ls -lh "$OUT" || true
+          if ! find "$OUT" -maxdepth 1 -type f \( -name '*.bin' -o -name '*.img' -o -name '*.trx' \) | grep -q .; then
+            echo "::error::没有生成固件镜像，请查看编译日志"
+            exit 1
+          fi
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ steps.tv.outputs.name }}-${{ steps.tv.outputs.sub }}-${{ inputs.profile }}-frpc-singbox
+          path: bin/targets/${{ steps.tv.outputs.name }}/${{ steps.tv.outputs.sub }}/*
+          if-no-files-found: error
+          retention-days: 30
