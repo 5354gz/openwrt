@@ -92,9 +92,11 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y build-essential flex bison gawk gettext git \
-            libncurses-dev libssl-dev python3 rsync unzip zlib1g-dev wget \
-            xsltproc file perl subversion
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y \
+            build-essential flex bison gawk gettext git \
+            libncurses-dev libncursesw5-dev libssl-dev python3 python3-setuptools \
+            rsync unzip zlib1g-dev wget xsltproc file perl subversion \
+            patch diffutils findutils coreutils gzip bzip2 which libc6-dev
 
       - name: Cache downloaded sources
         uses: actions/cache@v4
@@ -111,6 +113,7 @@ jobs:
 
       - name: Generate .config
         run: |
+          set -x
           TARGET_NAME="${TARGET%%/*}"
           SUBTARGET="${TARGET##*/}"
 
@@ -138,11 +141,15 @@ jobs:
           CONFIG_PACKAGE_ca-bundle=y
           EOF
 
-          make defconfig
+          echo "===== 写入的 .config ====="
+          cat .config
+
+          echo "===== 执行 make defconfig ====="
+          make defconfig V=s
 
           echo "===== 关键配置核对 ====="
           grep -E '^CONFIG_TARGET_|^CONFIG_PACKAGE_(frpc|sing-box|sing-box-tiny|kmod-tun|ip-full)=' .config \
-            | grep -E 'DEVICE|frpc|sing-box|kmod-tun|ip-full' | head -30
+            | grep -E 'DEVICE|frpc|sing-box|kmod-tun|ip-full' | head -30 || true
 
       - name: Build firmware
         run: |
