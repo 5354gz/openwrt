@@ -7,6 +7,8 @@ name: Build OpenWrt MIPSLE (frpc + sing-box TUN)
 # - 已内置：frpc、sing-box（TUN 为核心功能）+ kmod-tun + ip-full。
 # - TUN 运行时需以 root 启动 sing-box：/etc/config/sing-box 中设置 option user 'root'，
 #   并在 /etc/sing-box/config.json 中配置 "type": "tun" 的 inbound。
+# - 固定 ubuntu-24.04：ubuntu-latest 已滚动到 26.04（默认 uutils coreutils），
+#   OpenWrt 的 prerequisite check（install --version | grep GNU）会失败。
 
 on:
   workflow_dispatch:
@@ -59,7 +61,7 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - name: Checkout OpenWrt source
@@ -97,6 +99,17 @@ jobs:
             libncurses-dev libncursesw5-dev libssl-dev python3 python3-setuptools \
             rsync unzip zlib1g-dev wget xsltproc file perl subversion \
             patch diffutils findutils coreutils gzip bzip2 which libc6-dev
+
+      - name: Preflight - GNU coreutils
+        run: |
+          echo "===== 运行环境 ====="
+          . /etc/os-release && echo "$PRETTY_NAME"
+          echo "install -> $(command -v install)"
+          install --version | head -1
+          if ! install --version | grep -q GNU; then
+            echo "::error::install 不是 GNU coreutils，OpenWrt prerequisite check 会失败；请确认 runs-on 为 ubuntu-24.04"
+            exit 1
+          fi
 
       - name: Cache downloaded sources
         uses: actions/cache@v4
