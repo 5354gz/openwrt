@@ -167,14 +167,8 @@ jobs:
 
           # 所有软件直接编入 squashfs，overlay 保持空白；移除在线升级相关包进一步减小 rootfs
           # 若不需要 PPPoE，可追加 -ppp -ppp-mod-pppoe 再省约 1MB（按需）
-          PKGS="
-            luci
-            luci-i18n-base-zh-cn
-            frpc ${SINGBOX_PKG}
-            kmod-tun kmod-inet-diag kmod-netlink-diag
-            ca-bundle
-            -luci-app-attendedsysupgrade -attendedsysupgrade-common -owut
-          "
+          # 注意：PACKAGES 必须是单行空格分隔，ImageBuilder 内部会把它拼进 bash -c，换行会导致引号错误
+          PKGS="luci luci-i18n-base-zh-cn frpc ${SINGBOX_PKG} kmod-tun kmod-inet-diag kmod-netlink-diag ca-bundle -luci-app-attendedsysupgrade -attendedsysupgrade-common -owut"
 
           if [ "$INCLUDE_FRPS" = "true" ]; then
             PKGS="$PKGS frps luci-app-frpc luci-app-frps luci-i18n-frpc-zh-cn luci-i18n-frps-zh-cn"
