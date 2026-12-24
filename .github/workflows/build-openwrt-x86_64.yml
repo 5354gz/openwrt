@@ -1,0 +1,240 @@
+# X86_64 设备 OpenWrt 稳定版固件构建
+#
+# 设计要点：
+# 1. 官方稳定版 25.12.7 的 x86/64 ImageBuilder，Profile=generic，同时产出 BIOS/EFI 合并镜像。
+# 2. frp（frpc + frps + LuCI）与 sing-box（含 TUN 所需内核模块）预装进只读 squashfs，
+#    并预置 TUN 网络/防火墙配置与示例 config.json。
+# 3. 空间：x86_64 的 combined 镜像用 CONFIG_TARGET_ROOTFS_PARTSIZE 决定 rootfs 分区大小
+#    （默认仅 104 MiB）。这里设为 320 MiB，扣除 squashfs 本身约 15~25 MiB 后，
+#    可装软件的 overlay 空间约 295~300 MiB。
+#
+# 用法：放到仓库 .github/workflows/ 下，在 Actions 页手动运行（workflow_dispatch）。
+
+name: Build OpenWrt for x86_64 (frp + sing-box TUN, ~300MB overlay)
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: 'OpenWrt 稳定版版本号'
+        required: true
+        default: '25.12.7'
+        type: string
+      rootfs_partsize:
+        description: 'rootfs 分区总大小 MiB（含 squashfs，320 ≈ 300MB 可用）'
+        required: true
+        default: '320'
+        type: string
+      singbox_package:
+        description: 'sing-box 版本（均支持 TUN；tiny 体积更小）'
+        required: true
+        default: 'sing-box'
+        type: choice
+        options:
+          - sing-box
+          - sing-box-tiny
+      include_frps:
+        description: '是否同时打包 frps 服务端（frpc 始终包含）'
+        required: false
+        default: true
+        type: boolean
+  push:
+    paths:
+      - '.github/workflows/build-openwrt-x86_64.yml'
+
+permissions:
+  contents: read
+
+env:
+  OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.7' }}
+  BOARD: x86
+  SUBTARGET: '64'
+  PROFILE: generic
+  ROOTFS_SIZE: ${{ inputs.rootfs_partsize || '320' }}
+  SINGBOX_PKG: ${{ inputs.sing_box_package || 'sing-box' }}
+  INCLUDE_FRPS: ${{ inputs.include_frps || 'true' }}
+
+jobs:
+  build:
+    name: Build x86_64 firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates zstd
+
+      - name: 下载并校验官方 ImageBuilder
+        run: |
+          set -euo pipefail
+          VER="$OPENWRT_VERSION"
+          BASE="https://downloads.openwrt.org/releases/${VER}/targets/${BOARD}/${SUBTARGET}"
+          IB="openwrt-imagebuilder-${VER}-${BOARD}-${SUBTARGET}.Linux-x86_64.tar.zst"
+          curl -fsSL --retry 3 --retry-delay 3 -o "$IB" "${BASE}/${IB}"
+          curl -fsSL --retry 3 -o sha256sums "${BASE}/sha256sums"
+          grep " \*${IB}$" sha256sums | sha256sum -c -
+          tar --zstd -xf "$IB"
+          echo "IB_DIR=openwrt-imagebuilder-${VER}-${BOARD}-${SUBTARGET}.Linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: 缓存下载过的软件包
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.IB_DIR }}/dl
+          key: x86_64-ib-dl-${{ env.OPENWRT_VERSION }}-${{ env.SINGBOX_PKG }}
+
+      - name: 生成 sing-box TUN 预配置
+        run: |
+          set -euo pipefail
+          mkdir -p files/etc/config files/etc/sing-box files/etc/uci-defaults
+
+          # TUN 模式必须以 root 运行；默认 enabled=0，填好出站配置后再启用
+          cat > files/etc/config/sing-box <<'EOF'
+          config main 'main'
+            option enabled '0'
+            option user 'root'
+            option conffile '/etc/sing-box/config.json'
+            option workdir '/usr/share/sing-box'
+          EOF
+
+          # 可直接通过 `sing-box check -c /etc/sing-box/config.json` 校验的 TUN 示例配置
+          # auto_detect_interface 自动识别 WAN 等默认网卡，通用 x86_64
+          # 启用前把 direct 出站替换为自己的代理出站即可
+          cat > files/etc/sing-box/config.json <<'EOF'
+          {
+            "log": {
+              "level": "info"
+            },
+            "inbounds": [
+              {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "tun0",
+                "inet4_address": "172.31.0.1/30",
+                "mtu": 9000,
+                "auto_route": true,
+                "strict_route": false,
+                "stack": "system",
+                "sniff": true
+              }
+            ],
+            "outbounds": [
+              {
+                "type": "direct",
+                "tag": "direct"
+              }
+            ],
+            "route": {
+              "auto_detect_interface": true,
+              "final": "direct"
+            }
+          }
+          EOF
+
+          # 首次启动时自动添加 tun0 接口与防火墙区域（幂等，只执行一次）
+          cat > files/etc/uci-defaults/99-singbox-tun <<'EOF'
+          #!/bin/sh
+          if ! uci -q get network.singbox >/dev/null; then
+            uci set network.singbox='interface'
+            uci set network.singbox.device='tun0'
+            uci set network.singbox.proto='none'
+            uci set network.singbox.auto='0'
+          fi
+
+          if ! uci -q get firewall.singbox >/dev/null; then
+            uci set firewall.singbox='zone'
+            uci set firewall.singbox.name='singbox'
+            uci set firewall.singbox.input='ACCEPT'
+            uci set firewall.singbox.output='ACCEPT'
+            uci set firewall.singbox.forward='ACCEPT'
+            uci set firewall.singbox.masq='1'
+            uci add_list firewall.singbox.network='singbox'
+
+            uci add firewall forwarding
+            uci set firewall.@forwarding[-1].src='lan'
+            uci set firewall.@forwarding[-1].dest='singbox'
+
+            uci add firewall forwarding
+            uci set firewall.@forwarding[-1].src='singbox'
+            uci set firewall.@forwarding[-1].dest='wan'
+          fi
+
+          uci commit network
+          uci commit firewall
+          exit 0
+          EOF
+          chmod 755 files/etc/uci-defaults/99-singbox-tun
+
+      - name: 使用 ImageBuilder 构建固件
+        run: |
+          set -euo pipefail
+          cd "$IB_DIR"
+
+          # PACKAGES 必须单行空格分隔，ImageBuilder 内部会把它拼进 bash -c，换行会导致引号错误
+          PKGS="luci luci-i18n-base-zh-cn frpc ${SINGBOX_PKG} kmod-tun kmod-inet-diag kmod-netlink-diag ca-bundle -luci-app-attendedsysupgrade -attendedsysupgrade-common -owut"
+
+          if [ "$INCLUDE_FRPS" = "true" ]; then
+            PKGS="$PKGS frps luci-app-frpc luci-app-frps luci-i18n-frpc-zh-cn luci-i18n-frps-zh-cn"
+          else
+            PKGS="$PKGS luci-app-frpc luci-i18n-frpc-zh-cn"
+          fi
+
+          echo "PACKAGES=$PKGS"
+          echo "ROOTFS_PARTSIZE=${ROOTFS_SIZE} MiB"
+          # ROOTFS_PARTSIZE 决定 x86_64 rootfs 分区总大小，从而决定 overlay 可用空间
+          make image PROFILE="$PROFILE" PACKAGES="$PKGS" FILES="../files" ROOTFS_PARTSIZE="$ROOTFS_SIZE" EXTRA_IMAGE_NAME="frp-singbox-tun"
+
+      - name: 校验并收集固件
+        run: |
+          set -euo pipefail
+          OUT="$IB_DIR/bin/targets/${BOARD}/${SUBTARGET}"
+          ls -lh "$OUT"
+
+          COMBINED=$(find "$OUT" -maxdepth 1 -name '*generic-squashfs-combined.img.gz' | head -n1)
+          if [ -z "$COMBINED" ]; then
+            echo "::error::未找到 squashfs-combined.img.gz 固件"
+            exit 1
+          fi
+
+          # 校验解压后的镜像尺寸与分区设置相符（gzip -l 读的是解压后大小，不受零填充压缩影响）
+          RAW_MB=$(( $(stat -c%s "$COMBINED") / 1048576 ))
+          UNC_MB=$(gzip -l "$COMBINED" | awk 'NR==2 {print int($2/1048576)}')
+          echo "combined.img.gz: 压缩 ${RAW_MB} MiB / 解压 ${UNC_MB} MiB (rootfs 分区 ${ROOTFS_SIZE} MiB)"
+          if [ "$UNC_MB" -lt "$ROOTFS_SIZE" ]; then
+            echo "::error::解压后镜像小于设定的 rootfs 分区，请检查 ROOTFS_PARTSIZE 是否生效"
+            exit 1
+          fi
+
+          mkdir -p artifacts
+          find "$OUT" -maxdepth 1 -type f \( \
+            -name '*generic-squashfs-combined*.img.gz' -o \
+            -name '*generic-squashfs-rootfs.img.gz' -o \
+            -name 'sha256sums' -o \
+            -name '*.manifest' \) -exec cp -v {} artifacts/ \;
+
+          {
+            echo "### x86_64 OpenWrt 固件构建完成"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| OpenWrt | ${OPENWRT_VERSION}（官方稳定版） |"
+            echo "| 设备 Profile | \`${PROFILE}\`（x86/64，BIOS + EFI 镜像） |"
+            echo "| 内置软件 | frpc / frps / ${SINGBOX_PKG} / kmod-tun / kmod-inet-diag / kmod-netlink-diag / LuCI 中文 |"
+            echo "| 空间 | rootfs 分区 ${ROOTFS_SIZE} MiB，可用 overlay ≈ $(( ROOTFS_SIZE - 20 )) MiB |"
+            echo ""
+            echo "启用 sing-box TUN：先编辑 \`/etc/sing-box/config.json\` 填入出站，再执行："
+            echo "\`\`\`sh"
+            echo "sing-box check -c /etc/sing-box/config.json"
+            echo "uci set sing-box.main.enabled=1 && uci commit sing-box"
+            echo "/etc/init.d/sing-box enable && /etc/init.d/sing-box restart"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ env.OPENWRT_VERSION }}-x86_64-frp-singbox-tun-${{ env.ROOTFS_SIZE }}m
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
